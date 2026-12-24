@@ -1,11 +1,12 @@
 """
-tg_ai_answer_fast.py - channel post -> LLM API -> DM to TARGET
+tg_ai_answer_fast.py - channel post -> AI bot + LLM API (first wins) -> DM to TARGET
     pip install telethon aiohttp cryptg
     pip install uvloop          (optional, Linux/macOS only)
 Control: type on / off / status in the terminal or in Saved Messages.
 """
 import asyncio
 import base64
+import io
 import os
 import re
 import time
@@ -13,8 +14,9 @@ import time
 import aiohttp
 from telethon import TelegramClient, events, utils
 from telethon.errors import FloodWaitError
+from telethon.helpers import add_surrogate, del_surrogate
 from telethon.sessions import StringSession
-from telethon.tl.types import PeerChannel
+from telethon.tl.types import MessageEntityBlockquote, PeerChannel
 
 # Faster event loop if available. Must be set before the client is created.
 try:
@@ -42,6 +44,7 @@ API_HASH = secret("API_HASH")
 SESSION_STRING = secret("SESSION_STRING")
 CHANNEL = peer(secret("CHANNEL"))
 TARGET = peer(secret("TARGET"))
+AI_BOT = peer(secret("AI_BOT"))
 
 API_URL = os.environ.get("API_URL", "https://api.groq.com/openai/v1/chat/completions")
 MODELS_URL = API_URL.replace("/chat/completions", "/models")
@@ -67,6 +70,12 @@ PROMPT = (
     "If it has options (A/B/C/D), give just the letter and short text. "
     "Same language as the question. If unsure, give your best short guess."
 )
+BOT_TIMEOUT = 40  # seconds to wait for the bot's real answer
+PROCESSING_WORDS = ("processing", "please wait", "one moment", "just a moment", "working on",
+                    "in progress", "image recognition", "processes your request",
+                    "\u23f3", "\U0001f914", "\u231b", "\u2328")
+WEAK_WORDS = ("wait", "thinking", "typing", "generating", "loading")  # only with "..."
+AD_WORDS = ("http", "t.me/", "www.", "sponsor", "promo", "advert")
 # =====================================================
 
 if not API_KEY:
@@ -74,7 +83,7 @@ if not API_KEY:
 
 client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 S = {"channel": None, "channel_id": None, "target": None, "http": None,
-     "seen": set(), "last_id": 0, "tasks": [], "running": set()}
+     "seen": set(), "last_id": 0, "bot_id": None, "pending": {}, "tasks": [], "running": set()}
 
 
 def set_armed(value):
@@ -143,6 +152,110 @@ async def ask_api(question, photo_bytes=None):
             t.cancel()
 
 
+def strip_reasoning(m):
+    """Removes quote blocks, <think> parts and '>' lines from a bot message."""
+    text = add_surrogate(m.message or "")  # entity offsets are UTF-16
+    quotes = [e for e in (m.entities or []) if isinstance(e, MessageEntityBlockquote)]
+    for e in sorted(quotes, key=lambda e: e.offset, reverse=True):
+        text = text[:e.offset] + text[e.offset + e.length:]
+    text = re.sub(r"<think>.*?(</think>|$)", "", del_surrogate(text), flags=re.S)
+    return "\n".join(l for l in text.splitlines() if not l.lstrip().startswith(">")).strip()
+
+
+def is_processing(text):
+    t = text.strip().lower()
+    if not t or re.fullmatch(r"[\W_]+", t):
+        return True
+    if len(t) < 200 and any(w in t for w in PROCESSING_WORDS):
+        return True
+    return len(t) < 80 and ("..." in t or "\u2026" in t) and any(w in t for w in WEAK_WORDS)
+
+
+def is_ad(m):
+    if m.media:
+        return True
+    if any(getattr(b, "url", None) for row in (m.buttons or []) for b in row):
+        return True
+    return any(w in (m.raw_text or "").lower() for w in AD_WORDS)
+
+
+async def on_bot_message(event):
+    if not event.is_private or event.chat_id != S["bot_id"] or event.out:
+        return
+    m = event.message
+    if m.reply_to_msg_id:
+        key = m.reply_to_msg_id
+    else:  # no reply link: newest question sent before this message
+        key = max((k for k in S["pending"] if k < m.id), default=None)
+    fut = S["pending"].get(key)
+    if not fut or fut.done() or is_ad(m):
+        return
+    text = strip_reasoning(m)
+    if not is_processing(text):  # later edits are checked again
+        fut.set_result(text[:500])
+
+
+client.add_event_handler(on_bot_message, events.NewMessage())
+client.add_event_handler(on_bot_message, events.MessageEdited())
+
+
+async def ask_bot(msg):
+    caption = f"{PROMPT}\n\nQUESTION:\n{msg.raw_text or ''}".strip()
+    while True:
+        try:
+            if msg.photo:
+                try:  # re-use the photo, no upload
+                    sent = await client.send_file(S["bot_id"], msg.photo, caption=caption)
+                except FloodWaitError:
+                    raise
+                except Exception:
+                    buf = io.BytesIO(await msg.download_media(file=bytes))
+                    buf.name = "question.jpg"
+                    sent = await client.send_file(S["bot_id"], buf, caption=caption)
+            else:
+                sent = await client.send_message(S["bot_id"], caption)
+            break
+        except FloodWaitError as e:
+            print(f"[BOT] flood wait {e.seconds}s - waiting")
+            await asyncio.sleep(e.seconds + 1)
+        except Exception as e:
+            print(f"[BOT] send failed: {e!r}")
+            return None
+    fut = asyncio.get_running_loop().create_future()
+    S["pending"][sent.id] = fut
+    try:
+        return await asyncio.wait_for(fut, BOT_TIMEOUT)
+    except asyncio.TimeoutError:
+        print("[BOT] timeout")
+        return None
+    finally:
+        S["pending"].pop(sent.id, None)
+
+
+async def ask_api_post(msg):
+    photo = await download_photo(msg) if msg.photo else None
+    if msg.photo and not photo and not msg.raw_text:
+        return None
+    return await ask_api(msg.raw_text or "", photo)
+
+
+async def first_answer(msg):
+    """Asks the bot and the API at the same time, returns (answer, source)."""
+    tasks = {asyncio.create_task(ask_api_post(msg)): "api",
+             asyncio.create_task(ask_bot(msg)): "bot"}
+    left = set(tasks)
+    try:
+        while left:
+            done, left = await asyncio.wait(left, return_when=asyncio.FIRST_COMPLETED)
+            for t in done:
+                if not t.exception() and t.result():
+                    return t.result(), tasks[t]
+        return None, None
+    finally:
+        for t in left:
+            t.cancel()
+
+
 async def keepalive():
     """Keeps the HTTPS connection open without spending model quota."""
     while True:
@@ -208,11 +321,7 @@ async def download_photo(msg):
 
 async def ask_and_answer(msg):
     t0 = time.perf_counter()
-    photo = await download_photo(msg) if msg.photo else None
-    if msg.photo and not photo and not msg.raw_text:
-        return
-    t1 = time.perf_counter()
-    answer = await ask_api(msg.raw_text or "", photo)
+    answer, source = await first_answer(msg)
     t2 = time.perf_counter()
     if not answer:
         print(f"[FAIL] no answer for post #{msg.id}")
@@ -228,9 +337,8 @@ async def ask_and_answer(msg):
             print(f"[SEND] failed: {e!r}")
             return
     t3 = time.perf_counter()
-    print(f"[ANSWER] {answer!r}")
-    print(f"[TIME] photo={t1 - t0:.2f}s | api={t2 - t1:.2f}s | "
-          f"send={t3 - t2:.2f}s | mine={t3 - t0:.2f}s")
+    print(f"[ANSWER] ({source}) {answer!r}")
+    print(f"[TIME] {source}={t2 - t0:.2f}s | send={t3 - t2:.2f}s | mine={t3 - t0:.2f}s")
 
 
 @client.on(events.NewMessage(chats="me", outgoing=True))
@@ -272,6 +380,7 @@ async def main():
     entity = await client.get_entity(S["channel"])
     S["channel_id"] = utils.get_peer_id(entity)
     S["target"] = await client.get_input_entity(TARGET)
+    S["bot_id"] = utils.get_peer_id(await client.get_entity(AI_BOT))
     target_name = utils.get_display_name(await client.get_entity(S["target"]))
     print(f"[START] channel={utils.get_display_name(entity)} "
           f"target={target_name} dc={client.session.dc_id}")
