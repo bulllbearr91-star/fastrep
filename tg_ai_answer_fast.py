@@ -217,11 +217,16 @@ async def ask_and_answer(msg):
     if not answer:
         print(f"[FAIL] no answer for post #{msg.id}")
         return
-    try:
-        await client.send_message(S["target"], answer)
-    except Exception as e:
-        print(f"[SEND] failed: {e!r}")
-        return
+    while True:
+        try:
+            await client.send_message(S["target"], answer)
+            break
+        except FloodWaitError as e:
+            print(f"[SEND] flood wait {e.seconds}s - waiting")
+            await asyncio.sleep(e.seconds + 1)
+        except Exception as e:
+            print(f"[SEND] failed: {e!r}")
+            return
     t3 = time.perf_counter()
     print(f"[ANSWER] {answer!r}")
     print(f"[TIME] photo={t1 - t0:.2f}s | api={t2 - t1:.2f}s | "
@@ -257,6 +262,7 @@ async def main():
     await client.connect()
     if not await client.is_user_authorized():
         raise SystemExit("SESSION_STRING is invalid or expired: create a new one")
+    client.flood_sleep_threshold = 24 * 60 * 60  # startup: wait out any flood limit
     await client.get_dialogs()
 
     ch = CHANNEL
@@ -266,6 +272,9 @@ async def main():
     entity = await client.get_entity(S["channel"])
     S["channel_id"] = utils.get_peer_id(entity)
     S["target"] = await client.get_input_entity(TARGET)
+    target_name = utils.get_display_name(await client.get_entity(S["target"]))
+    print(f"[START] channel={utils.get_display_name(entity)} "
+          f"target={target_name} dc={client.session.dc_id}")
 
     S["http"] = aiohttp.ClientSession(
         headers={"Authorization": f"Bearer {API_KEY}"},
@@ -274,9 +283,6 @@ async def main():
     )
     test = await ask_api("Say OK")
     print(f"[API] warm-up: {test!r}")
-    print(f"[START] channel={getattr(entity, 'title', CHANNEL)} "
-          f"target={TARGET} dc={client.session.dc_id}")
-
     last = await client.get_messages(S["channel"], limit=1)
     if last:
         S["last_id"] = last[0].id
