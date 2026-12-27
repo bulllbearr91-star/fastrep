@@ -48,9 +48,9 @@ API_ID = int(secret("API_ID"))
 API_HASH = secret("API_HASH")
 SESSION_STRING = secret("SESSION_STRING")
 CHANNEL = peer(secret("ACHANNEL"))
-TARGET = peer(secret("TARGET"))
+TARGET = peer(secret("ATARGET"))
 CHANNEL_TEST = peer(secret("ACHANNEL_TEST"))
-TARGET_TEST = peer(secret("TARGET_TEST"))
+TARGET_TEST = peer(secret("ATARGET_TEST"))
 AI_BOT = peer(secret("AI_BOT"))
 
 API_URL = os.environ.get("API_URL", "https://api.groq.com/openai/v1/chat/completions")
@@ -65,7 +65,7 @@ MODEL = os.environ.get("MODEL") or "openai/gpt-oss-20b"
 VISION_MODEL = os.environ.get("VISION_MODEL") or "qwen/qwen3.8-27b"
 MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "60"))
 KEEPALIVE = float(os.environ.get("KEEPALIVE", "45"))
-POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "1.0"))  # 0 = events only
+POLL_INTERVAL = float(os.environ.get("POLL_INTERVAL", "0.5"))  # 0 = events only
 PHOTO_THUMB = os.environ.get("PHOTO_THUMB", "-2")   # empty = full size
 ANSWER_TIMEOUT = 4
 RACE = int(os.environ.get("RACE", "2"))  # parallel copies of each question
@@ -150,7 +150,7 @@ async def ask_once(question, photo_bytes=None):
 
 async def ask_api(question, photo_bytes=None):
     """Send RACE copies at once, use the first answer, cancel the rest."""
-    tasks = [asyncio.create_task(ask_once(question, phot_bytes))
+    tasks = [asyncio.create_task(ask_once(question, photo_bytes))
              for _ in range(max(RACE, 1))]
     try:
         for done in asyncio.as_completed(tasks):
@@ -431,8 +431,8 @@ async def on_saved(event):
         await ping_api()
         await event.respond(f"Ready. Mode = {S['mode'].upper()}, ARMED = {ARMED}")
         return
-    if t in ("=real", "=test"):
-        name = t[1:]
+    if t in ("real", "test"):
+        name = t
         if name == S["mode"]:
             await event.respond(f"Already on {name.upper()}")
             return
@@ -477,6 +477,10 @@ async def main():
 
     me = await client.get_me()
     S["account"] = f"{utils.get_display_name(me)} (id {me.id})"
+    dc = client.session.dc_id
+    where = {1: "Miami, USA", 2: "Amsterdam, Netherlands", 3: "Miami, USA",
+             4: "Amsterdam, Netherlands", 5: "Singapore"}.get(dc, "unknown")
+    print(f"[SERVER] account is on DC{dc} ({where})")
     S["bot_id"] = utils.get_peer_id(await client.get_entity(AI_BOT))
     S["modes"]["test"] = await load_mode(CHANNEL_TEST, TARGET_TEST)
     S["modes"]["real"] = await load_mode(CHANNEL, TARGET)

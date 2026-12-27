@@ -20,9 +20,9 @@ except ImportError:
 
 try:  # optional: faster event loop on Linux  (pip install uvloop)
     import uvloop
-    asyncio.set_event_loop_policy(uvloop.EventLoopPolicy())
+    asyncio.set_event_loop(uvloop.new_event_loop())
 except ImportError:
-    pass
+    asyncio.set_event_loop(asyncio.new_event_loop())
 
 import pytesseract
 from PIL import Image, ImageOps
@@ -75,10 +75,10 @@ DUPLICATE = object()   # send_fast result: "someone already sent this exact comm
 # ---------- SETTINGS ----------
 API_ID = int(os.environ.get("API_ID", 12345))   # from my.telegram.org
 API_HASH = os.environ.get("API_HASH", "your_api_hash")
-CHANNEL = os.environ.get("CHANNEL", "channel_username")   # channel to watch (without @)
+CHANNEL = os.environ.get("ECHANNEL", "channel_username")   # channel to watch (without @)
 if str(CHANNEL).lstrip("-").isdigit():                     # numeric channel id -> int (Telethon needs an int)
     CHANNEL = int(CHANNEL)
-CHANNEL_TEST = os.environ.get("CHANNEL_TEST", "").strip()   # test channel: watched FIRST. "=real" / "=test" in Saved Messages switches
+CHANNEL_TEST = os.environ.get("ECHANNEL_TEST", "").strip()   # test channel: watched FIRST. "=real" / "=test" in Saved Messages switches
 if CHANNEL_TEST.lstrip("-").isdigit():
     CHANNEL_TEST = int(CHANNEL_TEST)
 
@@ -313,6 +313,8 @@ async def get_discussion_target(channel_input, post_id):
     """Ask Telegram for the comment thread, GENTLY, and NEVER give up (the caller cancels this task as soon as
     the group update brings the thread). Attempts: 1st at once, then every 3s, later every 5s, then every 8s,
     so we never hammer GetDiscussionMessageRequest (that caused the flood waits and the lost post 3767)."""
+    await asyncio.sleep(5.0)   # backup only: give the group update time to arrive
+
     n = 0
     while True:
         try:
