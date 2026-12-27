@@ -3,6 +3,10 @@ tg_ai_answer_fast.py - channel post -> AI bot + LLM API (first wins) -> DM to TA
     pip install telethon aiohttp cryptg
     pip install uvloop          (optional, Linux/macOS only)
 Control: type on / off / status in the terminal or in Saved Messages.
+         type check in Saved Messages to test both AIs.
+         type =real / =test in Saved Messages to switch CHANNEL and TARGET together.
+         type ready in Saved Messages to warm up the connections.
+Starts in TEST mode (CHANNEL_TEST -> TARGET_TEST).
 """
 import asyncio
 import base64
@@ -10,6 +14,7 @@ import io
 import os
 import re
 import time
+from types import SimpleNamespace
 
 import aiohttp
 from telethon import TelegramClient, events, utils
@@ -42,8 +47,10 @@ def secret(name):
 API_ID = int(secret("API_ID"))
 API_HASH = secret("API_HASH")
 SESSION_STRING = secret("SESSION_STRING")
-CHANNEL = peer(secret("CHANNEL"))
+CHANNEL = peer(secret("ACHANNEL"))
 TARGET = peer(secret("TARGET"))
+CHANNEL_TEST = peer(secret("ACHANNEL_TEST"))
+TARGET_TEST = peer(secret("TARGET_TEST"))
 AI_BOT = peer(secret("AI_BOT"))
 
 API_URL = os.environ.get("API_URL", "https://api.groq.com/openai/v1/chat/completions")
@@ -71,10 +78,13 @@ PROMPT = (
     "Same language as the question. If unsure, give your best short guess."
 )
 BOT_TIMEOUT = 40  # seconds to wait for the bot's real answer
+BOT_LOADING_TIMEOUT = 180  # total wait if the bot showed a "loading" message
 PROCESSING_WORDS = ("processing", "please wait", "one moment", "just a moment", "working on",
                     "in progress", "image recognition", "processes your request",
                     "\u23f3", "\U0001f914", "\u231b", "\u2328")
 WEAK_WORDS = ("wait", "thinking", "typing", "generating", "loading")  # only with "..."
+STATUS_LINE = re.compile(r"^\W*(analy[sz]ing|searching|loading|thinking|generating|processing|typing)"
+                         r"(\s+(your|the)\s+\w+)?\W*$")
 AD_WORDS = ("http", "t.me/", "www.", "sponsor", "promo", "advert")
 # =====================================================
 
@@ -83,7 +93,8 @@ if not API_KEY:
 
 client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 S = {"channel": None, "channel_id": None, "target": None, "http": None,
-     "seen": set(), "last_id": 0, "bot_id": None, "pending": {}, "tasks": [], "running": set()}
+     "seen": set(), "last_id": 0, "bot_id": None, "pending": {}, "tasks": [], "running": set(),
+     "modes": {}, "mode": None, "account": "", "loading": set()}
 
 
 def set_armed(value):
@@ -139,7 +150,7 @@ async def ask_once(question, photo_bytes=None):
 
 async def ask_api(question, photo_bytes=None):
     """Send RACE copies at once, use the first answer, cancel the rest."""
-    tasks = [asyncio.create_task(ask_once(question, photo_bytes))
+    tasks = [asyncio.create_task(ask_once(question, phot_bytes))
              for _ in range(max(RACE, 1))]
     try:
         for done in asyncio.as_completed(tasks):
@@ -164,7 +175,7 @@ def strip_reasoning(m):
 
 def is_processing(text):
     t = text.strip().lower()
-    if not t or re.fullmatch(r"[\W_]+", t):
+    if not t or re.fullmatch(r"[\W_]+", t) or STATUS_LINE.match(t):
         return True
     if len(t) < 200 and any(w in t for w in PROCESSING_WORDS):
         return True
@@ -191,7 +202,9 @@ async def on_bot_message(event):
     if not fut or fut.done() or is_ad(m):
         return
     text = strip_reasoning(m)
-    if not is_processing(text):  # later edits are checked again
+    if is_processing(text):  # loading is not an answer; later edits are checked again
+        S["loading"].add(key)
+    else:
         fut.set_result(text[:500])
 
 
@@ -224,12 +237,17 @@ async def ask_bot(msg):
     fut = asyncio.get_running_loop().create_future()
     S["pending"][sent.id] = fut
     try:
-        return await asyncio.wait_for(fut, BOT_TIMEOUT)
-    except asyncio.TimeoutError:
+        done, _ = await asyncio.wait({fut}, timeout=BOT_TIMEOUT)
+        if not done and sent.id in S["loading"]:
+            print("[BOT] still loading - waiting longer")
+            done, _ = await asyncio.wait({fut}, timeout=BOT_LOADING_TIMEOUT - BOT_TIMEOUT)
+        if done:
+            return fut.result()
         print("[BOT] timeout")
         return None
     finally:
         S["pending"].pop(sent.id, None)
+        S["loading"].discard(sent.id)
 
 
 async def ask_api_post(msg):
@@ -250,6 +268,8 @@ async def first_answer(msg):
             for t in done:
                 if not t.exception() and t.result():
                     return t.result(), tasks[t]
+                if tasks[t] == "api" and left:
+                    print("[API] no answer -> waiting for the bot's answer")
         return None, None
     finally:
         for t in left:
@@ -260,11 +280,15 @@ async def keepalive():
     """Keeps the HTTPS connection open without spending model quota."""
     while True:
         await asyncio.sleep(KEEPALIVE)
-        try:
-            async with S["http"].get(MODELS_URL) as r:
-                await r.read()
-        except Exception as e:
-            print(f"[KEEPALIVE] {e!r}")
+        await ping_api()
+
+
+async def ping_api():
+    try:
+        async with S["http"].get(MODELS_URL) as r:
+            await r.read()
+    except Exception as e:
+        print(f"[KEEPALIVE] {e!r}")
 
 
 @client.on(events.NewMessage())
@@ -279,23 +303,27 @@ async def handle_post(msg, via):
         return
     S["seen"].add(msg.id)
     S["last_id"] = max(S["last_id"], msg.id)
+    target = S["target"]  # fixed for this post, even if you switch while it is answered
     lag = time.time() - msg.date.timestamp()
     print(f"[LISTEN] post #{msg.id} via={via} | lag={lag:.1f}s | text={text[:60]!r}")
     if ARMED:
-        await ask_and_answer(msg)
+        await ask_and_answer(msg, target)
 
 
 async def poller():
     while True:
         await asyncio.sleep(POLL_INTERVAL)
+        channel = S["channel"]
         try:
-            msgs = await client.get_messages(S["channel"], limit=3, min_id=S["last_id"])
+            msgs = await client.get_messages(channel, limit=3, min_id=S["last_id"])
         except FloodWaitError as e:
             print(f"[POLL] flood wait {e.seconds}s - raise POLL_INTERVAL")
             await asyncio.sleep(e.seconds + 1)
             continue
         except Exception as e:
             print(f"[POLL] error: {e!r}")
+            continue
+        if channel is not S["channel"]:  # switched while reading: drop the old channel's posts
             continue
         for m in sorted(msgs, key=lambda x: x.id):
             if m.id not in S["seen"]:
@@ -319,7 +347,7 @@ async def download_photo(msg):
         return None
 
 
-async def ask_and_answer(msg):
+async def ask_and_answer(msg, target):
     t0 = time.perf_counter()
     answer, source = await first_answer(msg)
     t2 = time.perf_counter()
@@ -328,7 +356,7 @@ async def ask_and_answer(msg):
         return
     while True:
         try:
-            await client.send_message(S["target"], answer)
+            await client.send_message(target, answer)
             break
         except FloodWaitError as e:
             print(f"[SEND] flood wait {e.seconds}s - waiting")
@@ -341,16 +369,90 @@ async def ask_and_answer(msg):
     print(f"[TIME] {source}={t2 - t0:.2f}s | send={t3 - t2:.2f}s | mine={t3 - t0:.2f}s")
 
 
+async def load_mode(channel, target):
+    """Startup only: resolve everything once, so switching is instant."""
+    if isinstance(channel, int) and channel > 0:
+        channel = PeerChannel(channel)
+    ch = await client.get_input_entity(channel)
+    entity = await client.get_entity(ch)
+    tg = await client.get_input_entity(target)
+    tg_entity = await client.get_entity(tg)
+    return {"channel": ch, "channel_id": utils.get_peer_id(entity), "target": tg,
+            "channel_name": utils.get_display_name(entity),
+            "target_name": utils.get_display_name(tg_entity),
+            "target_id": utils.get_peer_id(tg_entity)}
+
+
+def describe(name):
+    m = S["modes"][name]
+    return (f"Account: {S['account']}\n"
+            f"Channel: {m['channel_name']} (id {m['channel_id']})\n"
+            f"Target: {m['target_name']} (id {m['target_id']})")
+
+
+async def activate(name):
+    m = S["modes"][name]
+    last = await client.get_messages(m["channel"], limit=1)
+    # no await between these lines: channel and target change in one step
+    S["mode"] = name
+    S["channel"], S["channel_id"], S["target"] = m["channel"], m["channel_id"], m["target"]
+    S["last_id"] = last[0].id if last else 0
+    S["seen"].clear()  # two channels can use the same post numbers
+    print(f"[SWITCH] {name.upper()} moves to:\n{describe(name)}")
+
+
+async def check_ais(event):
+    """Sends 'hii' to the API and the bot, replies with both answers."""
+    await event.respond("Checking...")
+
+    async def timed(name, coro):
+        t0 = time.perf_counter()
+        try:
+            answer = await coro
+        except Exception as e:
+            answer = f"error: {e!r}"
+        took = time.perf_counter() - t0
+        await event.respond(f"{name} ({took:.1f}s): {answer or 'no answer'}")
+
+    test_msg = SimpleNamespace(raw_text="hii", photo=None)
+    await asyncio.gather(
+        timed("API", ask_api("hii")),
+        timed("BOT", ask_bot(test_msg)),
+    )
+
+
 @client.on(events.NewMessage(chats="me", outgoing=True))
 async def on_saved(event):
     t = (event.raw_text or "").strip().lower()
+    if t in ("check", "/check"):
+        await check_ais(event)
+        return
+    if t == "ready":
+        await ping_api()
+        await event.respond(f"Ready. Mode = {S['mode'].upper()}, ARMED = {ARMED}")
+        return
+    if t in ("=real", "=test"):
+        name = t[1:]
+        if name == S["mode"]:
+            await event.respond(f"Already on {name.upper()}")
+            return
+        try:
+            await activate(name)
+        except Exception as e:
+            print(f"[SWITCH] failed: {e!r}")
+            await event.respond(f"Switch failed, still on {S['mode'].upper()}: {e!r}")
+            return
+        warning = ("⚠️ WARNING: REAL mode. BOTH channel and target changed!" if name == "real"
+                   else "Back to TEST mode. Both channel and target changed.")
+        await event.respond(f"{warning}\n{describe(name)}\nARMED = {ARMED}")
+        return
     if t in ("on", "/on"):
         set_armed(True)
     elif t in ("off", "/off"):
         set_armed(False)
     elif t not in ("status", "/status"):
         return
-    await event.respond(f"ARMED = {ARMED}")
+    await event.respond(f"ARMED = {ARMED} | mode = {S['mode'].upper()}")
 
 
 async def console():
@@ -363,7 +465,7 @@ async def console():
         if cmd in ("on", "off"):
             set_armed(cmd == "on")
         elif cmd == "status":
-            print(f"[MODE] ARMED = {ARMED}")
+            print(f"[MODE] ARMED = {ARMED} | {S['mode']}")
 
 
 async def main():
@@ -373,17 +475,11 @@ async def main():
     client.flood_sleep_threshold = 24 * 60 * 60  # startup: wait out any flood limit
     await client.get_dialogs()
 
-    ch = CHANNEL
-    if isinstance(ch, int) and ch > 0:
-        ch = PeerChannel(ch)
-    S["channel"] = await client.get_input_entity(ch)
-    entity = await client.get_entity(S["channel"])
-    S["channel_id"] = utils.get_peer_id(entity)
-    S["target"] = await client.get_input_entity(TARGET)
+    me = await client.get_me()
+    S["account"] = f"{utils.get_display_name(me)} (id {me.id})"
     S["bot_id"] = utils.get_peer_id(await client.get_entity(AI_BOT))
-    target_name = utils.get_display_name(await client.get_entity(S["target"]))
-    print(f"[START] channel={utils.get_display_name(entity)} "
-          f"target={target_name} dc={client.session.dc_id}")
+    S["modes"]["test"] = await load_mode(CHANNEL_TEST, TARGET_TEST)
+    S["modes"]["real"] = await load_mode(CHANNEL, TARGET)
 
     S["http"] = aiohttp.ClientSession(
         headers={"Authorization": f"Bearer {API_KEY}"},
@@ -392,9 +488,8 @@ async def main():
     )
     test = await ask_api("Say OK")
     print(f"[API] warm-up: {test!r}")
-    last = await client.get_messages(S["channel"], limit=1)
-    if last:
-        S["last_id"] = last[0].id
+    await activate("test")
+    print(f"[START] dc={client.session.dc_id}")
     set_armed(ARMED)
 
     # Show flood waits instead of letting Telethon sleep through them silently.
